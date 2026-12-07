@@ -27,12 +27,13 @@ export class TarAdapter implements ArchiveAdapter {
   private async *archiveChunks(): AsyncGenerator<Buffer> {
     const fileStream = fs.createReadStream(this.filePath);
     try {
-      const first = await new Promise<Buffer>((resolve, reject) => {
-        fileStream.once("data", (chunk: Buffer) => resolve(chunk));
-        fileStream.once("end", () => resolve(Buffer.alloc(0)));
-        fileStream.once("error", reject);
-      });
-      if (first.length === 0) return;
+      // Pull the first chunk through the async iterator, which keeps the
+      // stream paused: a `data` listener would switch it to flowing
+      // mode and discard chunks while the consumer is suspended.
+      const iterator = fileStream[Symbol.asyncIterator]();
+      const firstStep = await iterator.next();
+      if (firstStep.done) return;
+      const first = firstStep.value as Buffer;
       if (first[0] === 0x1f && first[1] === 0x8b) {
         const gunzip = zlib.createGunzip();
         fileStream.on("error", (err) => gunzip.destroy(err));
@@ -41,8 +42,10 @@ export class TarAdapter implements ArchiveAdapter {
         yield* gunzip as AsyncIterable<Buffer>;
       } else {
         yield first;
-        for await (const chunk of fileStream) {
-          yield chunk as Buffer;
+        let step = await iterator.next();
+        while (!step.done) {
+          yield step.value as Buffer;
+          step = await iterator.next();
         }
       }
     } finally {

@@ -144,4 +144,24 @@ describe("TarAdapter", () => {
     const content = await gzipAdapter.getContent("docs/readme.txt");
     expect(content.toString("utf8")).toBe("hello tar\n");
   });
+
+  it("lists every entry of a multi-chunk archive for a slow consumer", async () => {
+    // Regression pin: the archive spans several read chunks, and the
+    // consumer pauses between entries. No chunk may be lost while the
+    // consumer is paused.
+    const many: FixtureEntry[] = [];
+    for (let i = 0; i < 40; i++) {
+      many.push({ name: `bulk/file-${i}.txt`, content: "x".repeat(8192) });
+    }
+    const bulkPath = path.join(tmpDir, "bulk.tar");
+    fs.writeFileSync(bulkPath, buildTar(many));
+    const bulkAdapter = new TarAdapter(bulkPath);
+    const paths: string[] = [];
+    for await (const entry of bulkAdapter.listEntries()) {
+      paths.push(entry.path);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(paths).toEqual(many.map((entry) => entry.name));
+    await bulkAdapter.close();
+  });
 });
