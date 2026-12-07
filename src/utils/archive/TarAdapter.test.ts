@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { TarAdapter } from "./TarAdapter";
 
@@ -58,6 +59,7 @@ const FIXTURE_ENTRIES: FixtureEntry[] = [
 
 describe("TarAdapter", () => {
   let adapter: TarAdapter;
+  let gzipAdapter: TarAdapter;
   let tmpDir: string;
 
   beforeAll(() => {
@@ -65,10 +67,14 @@ describe("TarAdapter", () => {
     const filePath = path.join(tmpDir, "fixture.tar");
     fs.writeFileSync(filePath, buildTar(FIXTURE_ENTRIES));
     adapter = new TarAdapter(filePath);
+    const gzipPath = path.join(tmpDir, "fixture.tgz");
+    fs.writeFileSync(gzipPath, zlib.gzipSync(buildTar(FIXTURE_ENTRIES)));
+    gzipAdapter = new TarAdapter(gzipPath);
   });
 
   afterAll(async () => {
     await adapter.close();
+    await gzipAdapter.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -119,5 +125,23 @@ describe("TarAdapter", () => {
     await expect(adapter.getStream("missing.txt")).rejects.toThrow(
       "File not found in tar: missing.txt",
     );
+  });
+
+  it("lists the same entries from the gzipped form of the archive", async () => {
+    const entries = [];
+    for await (const entry of gzipAdapter.listEntries()) {
+      entries.push(entry);
+    }
+    expect(entries).toEqual([
+      { path: "docs/", type: "directory", size: 0 },
+      { path: "docs/readme.txt", type: "file", size: 10 },
+      { path: "./prefixed.txt", type: "file", size: 8 },
+      { path: "plain.txt", type: "file", size: 13 },
+    ]);
+  });
+
+  it("reads entry content from the gzipped form of the archive", async () => {
+    const content = await gzipAdapter.getContent("docs/readme.txt");
+    expect(content.toString("utf8")).toBe("hello tar\n");
   });
 });
