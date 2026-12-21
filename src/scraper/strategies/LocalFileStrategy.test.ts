@@ -461,4 +461,85 @@ describe("LocalFileStrategy", () => {
       } satisfies Partial<ScraperProgressEvent>),
     );
   });
+
+  describe("respectGitignore", () => {
+    it("judges an entry that cannot be looked at by its path alone", async () => {
+      const strategy = new LocalFileStrategy(appConfig);
+      const options: ScraperOptions = {
+        url: "file:///testdir",
+        library: "test",
+        version: "1.0",
+        maxPages: 10,
+        maxDepth: 2,
+        respectGitignore: true,
+      };
+      const progressCallback = vi.fn<ProgressCallback<ScraperProgressEvent>>();
+
+      vol.fromJSON(
+        {
+          "/testdir/.gitignore": "ignored.md\n",
+          "/testdir/keep.md": "# Keep",
+          "/testdir/ignored.md": "# Unreadable and ignored",
+          "/testdir/locked.md": "# Unreadable",
+        },
+        "/",
+      );
+
+      // A directory can be listable but not searchable, which makes lstat on
+      // one of its entries fail even though readdir succeeded. memfs backs the
+      // mocked node:fs/promises, so spying here is what the strategy sees.
+      const realLstat = vol.promises.lstat.bind(vol.promises);
+      const lstatSpy = vi.spyOn(vol.promises, "lstat").mockImplementation((async (
+        target: string,
+      ) => {
+        if (["/testdir/ignored.md", "/testdir/locked.md"].includes(String(target))) {
+          throw Object.assign(new Error("EACCES: permission denied"), {
+            code: "EACCES",
+          });
+        }
+        return realLstat(target);
+      }) as typeof vol.promises.lstat);
+
+      try {
+        await strategy.scrape(options, progressCallback);
+      } finally {
+        lstatSpy.mockRestore();
+      }
+
+      // The rules still apply to it, and a fetch tells what it is.
+      expect(storedCalls(progressCallback).map(([event]) => event.currentUrl)).toEqual([
+        "file:///testdir/keep.md",
+        "file:///testdir/locked.md",
+      ]);
+    });
+  });
+
+  it("should index index.html files inside a crawled local directory", async () => {
+    const strategy = new LocalFileStrategy(appConfig);
+    const options: ScraperOptions = {
+      url: "file:///docs",
+      library: "docs",
+      version: "1.0",
+      maxPages: 10,
+      maxDepth: 2,
+    };
+    const progressCallback = vi.fn<ProgressCallback<ScraperProgressEvent>>();
+
+    vol.fromJSON(
+      {
+        "/docs/index.html":
+          "<html><head><title>Home</title></head><body><h1>Home</h1><p>Welcome</p></body></html>",
+        "/docs/sub/index.html":
+          "<html><head><title>Sub</title></head><body><h1>Sub</h1><p>Nested</p></body></html>",
+      },
+      "/",
+    );
+
+    await strategy.scrape(options, progressCallback);
+
+    expect(storedCalls(progressCallback).map(([event]) => event.currentUrl)).toEqual([
+      "file:///docs/index.html",
+      "file:///docs/sub/index.html",
+    ]);
+  });
 });

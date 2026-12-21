@@ -22,8 +22,8 @@ This document is the overview. The documents under [References](#references) cov
 | Path | Contents |
 |---|---|
 | `src/index.ts`, `src/cli/` | Entry point and the CLI commands; every server mode starts here |
-| `src/app/` | `AppServer` (Fastify), public URL and base-path handling, host and origin policy |
-| `src/services/` | `openBackend`, the API client, the merged tRPC router, the MCP HTTP service |
+| `src/app/` | `AppServer` (Fastify), public URL and base-path handling |
+| `src/services/` | `openBackend`, the API client, the merged tRPC router, host/origin policy, the MCP HTTP service, `TelemetryService` |
 | `src/mcp/` | MCP server, tool registration, stdio transport, built-in instructions |
 | `src/tools/` | Business logic shared by the CLI and MCP |
 | `src/pipeline/` | Job queue, job execution and the client for a remote worker |
@@ -198,6 +198,8 @@ A crawl that ends early, because an item failed or the job was cancelled, aborts
 
 Playwright's headless shell is the default binary. Installs made with `playwright install --no-shell` have only the full Chromium build, and the launch falls back to it. `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` overrides both. When neither of Playwright's builds is installed, a system Chromium (`/usr/lib/chromium/chromium`, `/usr/bin/chromium` or `/usr/bin/chromium-browser`) is used if one exists.
 
+`FetchUrlTool` serves the `fetch_url` tool and the `fetch-url` command. It owns one fetcher and one set of pipelines, and with them one browser, which concurrent calls share. The tool counts the calls in flight and closes the fetcher and pipelines as soon as the last one has finished, so a call that finishes never closes the browser of one that is still rendering. Nothing stays open between calls. A call that arrives while a close is running waits for it and then starts a fresh browser.
+
 Commands that can launch a browser in their own process (the default server, `mcp`, `worker`, `fetch-url`, and `scrape`, `refresh` and `web` without `--server-url`) make sure one is installed before they start. Either of Playwright's builds counts. When both are missing, the command installs the headless shell with the CLI of the bundled Playwright, so the revision matches what the launch looks for. The install runs with `--no-remove`, because another process may be running browsers that Playwright would otherwise delete as unused.
 
 #### Sub-resource blocklist
@@ -223,7 +225,7 @@ A scrape reports four counters. `totalDiscovered` counts URLs admitted to the qu
 
 `pagesScraped` converges on `totalPages` because every queued item reaches exactly one outcome — depth, scope, patterns and content type are all filtered before admission, so nothing is queued and then silently discarded. `maxPages` bounds `pagesIndexed` rather than attempts, so asking for 100 pages yields 100 pages; the denominator stretches by the number of items that produced nothing, which keeps the fraction able to complete.
 
-Every event names its outcome — stored, unchanged, absent, empty, skipped or failed. This matters most for the two that both arrive without content: a `304` is unchanged and the stored page is kept, while an empty `200` means the page exists and holds nothing, and its stored content is replaced. When a pipeline errors while producing nothing, nothing has been learned about the page, so the previous content is left alone and the response validator withheld, which keeps the next refresh unconditional instead of caching a failure forever. See [Refresh Architecture](docs/concepts/refresh-architecture.md).
+Every event names its outcome — stored, unchanged, absent, excluded, empty, skipped or failed. This matters most for the two that both arrive without content: a `304` is unchanged and the stored page is kept, while an empty `200` means the page exists and holds nothing, and its stored content is replaced. When a pipeline errors while producing nothing, nothing has been learned about the page, so the previous content is left alone and the response validator withheld, which keeps the next refresh unconditional instead of caching a failure forever. See [Refresh Architecture](docs/concepts/refresh-architecture.md).
 
 ### Storage and Search
 
@@ -282,7 +284,7 @@ The MCP server publishes the tools layer as MCP tools. It is built on the MCP Ty
 
 - stdio transport: for AI tools that launch the server as a child process. It serves clients on protocol revision 2026-07-28 and on earlier, handshake-based revisions.
 - HTTP transport: Streamable HTTP at `/mcp`, for protocol revision 2026-07-28 and, statelessly, for clients on earlier handshake-based revisions. The SDK's per-request handler is mounted on the application's Fastify route. Before it, the route checks the browser `Origin`, answers CORS preflights and non-POST methods, and verifies bearer tokens when authentication is enabled.
-- Host check: a global hook refuses (`403`) every request and WebSocket upgrade whose `Host` names an unknown host, which stops DNS rebinding. Accepted are IP literals, `localhost`, single-label names, the public URL's host and the hosts of `server.allowedOrigins` (`createHostPolicy` in `src/app/originPolicy.ts`).
+- Host check: a global hook refuses (`403`) every request and WebSocket upgrade whose `Host` names an unknown host, which stops DNS rebinding. Accepted are IP literals, `localhost`, single-label names, the public URL's host and the hosts of `server.allowedOrigins` (`createHostPolicy` in `src/services/originPolicy.ts`).
 - Deprecated HTTP+SSE transport: `GET /sse` and `POST /messages`, registered only while authentication is off, for handshake-era clients. It uses the SDK's frozen `SSEServerTransport` from `@modelcontextprotocol/server-legacy`, with one MCP server instance per stream, and goes away in a future major release.
 
 When authentication is enabled, the HTTP transport acts as an OAuth 2.0 resource server. It publishes protected resource metadata and accepts only JWTs the configured identity provider issued for its public URL; see [Authentication](docs/infrastructure/authentication.md).

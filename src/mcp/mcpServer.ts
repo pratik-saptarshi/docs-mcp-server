@@ -174,7 +174,15 @@ function createToolInputSchemas(config: AppConfig) {
       excludePatterns: patternsSchema
         .optional()
         .describe(
-          "Patterns for excluding URLs during scraping. Pass one or more patterns as a comma-separated string or as an array. Commas inside { }, [ ] or ( ) are preserved; escape a literal comma with a backslash. Exclude takes precedence over include. Regex patterns must be wrapped in slashes, e.g. /pattern/.",
+          "Patterns for excluding URLs during scraping. Pass one or more patterns as a comma-separated string or as an array. Commas inside { }, [ ] or ( ) are preserved; escape a literal comma with a backslash. Exclude takes precedence over include. Regex patterns must be wrapped in slashes, e.g. /pattern/. Globs starting with **/ match only below the scraped URL. If not set, built-in default patterns exclude changelogs, licenses, and test, build, archive and non-English locale folders; any value, even an empty one, replaces the defaults.",
+        ),
+      respectGitignore: z
+        .boolean()
+        .optional()
+        .describe(
+          "For file:// directories, skip files matched by .gitignore rules in the " +
+            "indexed folder and below. Rules in parent folders, global excludes, and " +
+            ".git/info/exclude are not applied. Defaults to true.",
         ),
     }),
     refreshVersion: z.object({
@@ -357,7 +365,7 @@ function createMcpServerInstance(
       "scrape_docs",
       {
         description:
-          "Scrape and index documentation from a URL for a library. Use this tool to index a new library or a new version. Scraping a library version that already exists is rejected unless `replace` is true; use refresh_version to update an existing version in place.",
+          "Scrape and index documentation from a URL for a library. Use this tool to index a new library or a new version. Scraping a library version that already exists is rejected unless `replace` is true; use refresh_version to update an existing version in place. Unless `excludePatterns` is set, built-in default exclude patterns skip changelogs, licenses, and test, build, archive and non-English locale folders below the URL; any `excludePatterns` value, even an empty one, replaces them. The job runs in the background: check get_job_info, which warns when the job stored no documents.",
         inputSchema: schemas.scrapeDocs,
         annotations: {
           title: "Scrape New Library Documentation",
@@ -377,6 +385,7 @@ function createMcpServerInstance(
         preserveHashes,
         includePatterns,
         excludePatterns,
+        respectGitignore,
       }) => {
         // Track MCP tool usage
         telemetry.track(TelemetryEvent.TOOL_USED, {
@@ -389,6 +398,7 @@ function createMcpServerInstance(
           maxPages,
           maxDepth,
           scope,
+          respectGitignore,
         });
 
         try {
@@ -408,6 +418,7 @@ function createMcpServerInstance(
               preserveHashes,
               includePatterns,
               excludePatterns,
+              respectGitignore,
             },
           });
 
@@ -739,7 +750,7 @@ ${r.content}\n`,
           const formattedJobs = result.jobs
             .map(
               (job: JobInfo) =>
-                `- ID: ${job.id}\n  Status: ${job.status}\n  Library: ${job.library}\n  Version: ${job.version}\n  Created: ${job.createdAt}${job.startedAt ? `\n  Started: ${job.startedAt}` : ""}${job.finishedAt ? `\n  Finished: ${job.finishedAt}` : ""}${job.error ? `\n  Error: ${job.error}` : ""}`,
+                `- ID: ${job.id}\n  Status: ${job.status}\n  Library: ${job.library}\n  Version: ${job.version}\n  Created: ${job.createdAt}${job.startedAt ? `\n  Started: ${job.startedAt}` : ""}${job.finishedAt ? `\n  Finished: ${job.finishedAt}` : ""}${job.error ? `\n  Error: ${job.error}` : ""}${job.warning ? `\n  Warning: ${job.warning}` : ""}`,
             )
             .join("\n\n");
           return createResponse(
@@ -778,7 +789,7 @@ ${r.content}\n`,
           const result = await tools.getJobInfo.execute({ jobId });
           // Tool now guarantees result.job is always present on success
           const job = result.job;
-          const formattedJob = `- ID: ${job.id}\n  Status: ${job.status}\n  Library: ${job.library}@${job.version}\n  Created: ${job.createdAt}${job.startedAt ? `\n  Started: ${job.startedAt}` : ""}${job.finishedAt ? `\n  Finished: ${job.finishedAt}` : ""}${job.error ? `\n  Error: ${job.error}` : ""}`;
+          const formattedJob = `- ID: ${job.id}\n  Status: ${job.status}\n  Library: ${job.library}@${job.version}\n  Created: ${job.createdAt}${job.startedAt ? `\n  Started: ${job.startedAt}` : ""}${job.finishedAt ? `\n  Finished: ${job.finishedAt}` : ""}${job.error ? `\n  Error: ${job.error}` : ""}${job.warning ? `\n  Warning: ${job.warning}` : ""}`;
           return createResponse(`Job Info:\n\n${formattedJob}`);
         } catch (error) {
           // Tool now throws error when job not found
