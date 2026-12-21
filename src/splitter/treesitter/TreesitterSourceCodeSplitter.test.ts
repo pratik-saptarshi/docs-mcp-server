@@ -3,7 +3,7 @@
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
-import type { SplitterConfig } from "../types";
+import type { Chunk, SplitterConfig } from "../types";
 import { TreesitterSourceCodeSplitter } from "./TreesitterSourceCodeSplitter";
 
 const mockConfig: SplitterConfig = {
@@ -34,10 +34,17 @@ describe("TreesitterSourceCodeSplitter", () => {
     it("picks a tree-sitter parser by content type and falls back to size-based splitting", async () => {
       const javascript = 'function hello() {\n  return "world";\n}\n';
       const python = 'def hello():\n    return "world"\n';
+      const go = 'func hello() string {\n\treturn "world"\n}\n';
+      const java = "class Greeter {\n  void hello() {}\n}\n";
       // A parsed file yields a chunk for the `hello` declaration; the fallback keeps the
       // whole file in one root-level chunk. Fallback rows use JavaScript, which the
       // TypeScript parser would split if the content type reached it.
       const parsed = [{ level: 1, path: ["hello"] }];
+      const parsedJava = [
+        { level: 1, path: ["Greeter"] },
+        { level: 2, path: ["Greeter", "hello"] },
+        { level: 1, path: ["Greeter"] },
+      ];
       const fallback = [{ level: 0, path: [] }];
       const cases: Array<
         [contentType: string | undefined, code: string, expected: typeof parsed]
@@ -60,6 +67,13 @@ describe("TreesitterSourceCodeSplitter", () => {
         ["TEXT/PYTHON", python, parsed],
         // A content type ending in a file extension picks the parser by extension.
         ["foo.py", python, parsed],
+        ["text/x-go", go, parsed],
+        ["TEXT/X-GO", go, parsed],
+        ["main.go", go, parsed],
+        ["text/x-java-source", java, parsedJava],
+        ["text/x-java", java, parsedJava],
+        ["TEXT/X-JAVA-SOURCE", java, parsedJava],
+        ["Greeter.java", java, parsedJava],
         ["notes.rb", javascript, fallback],
         ["text/ruby", javascript, fallback],
         ["text/plain", javascript, fallback],
@@ -639,7 +653,7 @@ processor = DataProcessor(CONFIG_FILE)`;
       const mainClassChunk = classChunks.find((c) => c.section.path.length === 1);
       expect(mainClassChunk).toBeDefined();
       expect(mainClassChunk!.section.level).toBe(1);
-      expect(mainClassChunk!.types).toContain("structural");
+      expect(mainClassChunk!.types).not.toContain("structural");
 
       // Check method boundaries
       const methodChunks = chunks.filter(
@@ -674,11 +688,702 @@ processor = DataProcessor(CONFIG_FILE)`;
       );
       expect(globalChunks.length).toBeGreaterThan(0);
 
-      // Verify we have both structural and content boundaries
-      const structuralChunks = chunks.filter((c) => c.types.includes("structural"));
-      const codeChunks = chunks.filter((c) => c.types.includes("code"));
-      expect(structuralChunks.length).toBeGreaterThan(0); // imports + class
-      expect(codeChunks.length).toBeGreaterThan(0); // functions + methods
+      // Top-level imports and the class declaration are searchable, so no chunk is structural
+      const importChunk = chunks.find((c) => c.content.includes("import os"));
+      expect(importChunk?.types).toEqual(["code"]);
+      expect(chunks.filter((c) => c.types.includes("structural"))).toEqual([]);
+    });
+  });
+
+  describe("structural declarations", () => {
+    const typeScriptSource = `/** Retries failed requests with exponential backoff. */
+@Injectable()
+export class RetryPolicy {
+  /** Default number of attempts. */
+  static readonly DEFAULT_ATTEMPTS = 3;
+  private baseDelayMs = 200;
+
+  next(attempt: number): number {
+    return this.baseDelayMs * 2 ** attempt;
+  }
+}
+
+export namespace Retries {
+  /** Policy for idempotent calls. */
+  export class Idempotent {
+    private readonly attempts = 5;
+
+    run(): void {}
+  }
+
+  export function none(): void {}
+}
+`;
+
+    const pythonSource = `import os
+from typing import Dict
+
+
+@dataclass
+class RetryPolicy:
+    """Retries failed requests with exponential backoff."""
+
+    MAX_ATTEMPTS = 3
+    base_delay_ms = 200
+
+    class Backoff:
+        """Delay curve between attempts."""
+
+        factor = 2
+
+        def delay(self, attempt):
+            return self.factor ** attempt
+
+    def next(self, attempt):
+        return self.base_delay_ms * 2 ** attempt
+`;
+
+    /** The chunk that holds `text`; fails the test when none does. */
+    const chunkWith = (chunks: Chunk[], text: string): Chunk => {
+      const found = chunks.find((c) => c.content.includes(text));
+      expect(found, `chunk with ${text}`).toBeDefined();
+      return found as Chunk;
+    };
+
+    it("keeps the doc comment, decorator, signature, constant and field of a TypeScript class in one chunk that search can find", async () => {
+      const chunks = await splitter.splitText(typeScriptSource, "text/typescript");
+
+      const header = chunkWith(chunks, "Retries failed requests");
+      expect(header.section.path).toEqual(["RetryPolicy"]);
+      expect(header.types).toEqual(["code"]);
+      for (const text of [
+        "@Injectable()",
+        "export class RetryPolicy",
+        "Default number of attempts.",
+        "DEFAULT_ATTEMPTS = 3",
+        "baseDelayMs = 200",
+      ]) {
+        expect.soft(header.content, text).toContain(text);
+      }
+    });
+
+    it("keeps the doc comment and field of a nested TypeScript class in a chunk that search can find", async () => {
+      const chunks = await splitter.splitText(typeScriptSource, "text/typescript");
+
+      const header = chunkWith(chunks, "Policy for idempotent calls.");
+      expect(header.section.path).toEqual(["Retries", "Idempotent"]);
+      expect(header.types).toEqual(["code"]);
+      expect(header.content).toContain("attempts = 5");
+    });
+
+    it("opens a TypeScript class nested in a namespace with an empty structural chunk", async () => {
+      const chunks = await splitter.splitText(typeScriptSource, "text/typescript");
+
+      const structural = chunks.filter((c) => c.types.includes("structural"));
+      expect(structural.map((c) => [c.section.path.join("."), c.content])).toEqual([
+        ["Retries.Idempotent", ""],
+      ]);
+      const anchor = chunks.indexOf(structural[0]);
+      expect(chunks[anchor + 1].section.path).toEqual(["Retries", "Idempotent"]);
+      expect(chunks[anchor + 1].content).toContain("Policy for idempotent calls.");
+    });
+
+    it("splits TypeScript source into chunks that rebuild it and stay within the max size", async () => {
+      const chunks = await splitter.splitText(typeScriptSource, "text/typescript");
+
+      expect(chunks.map((c) => c.content).join("")).toBe(typeScriptSource);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+    });
+
+    it("keeps the docstring, constant and field of a Python class in one chunk that search can find", async () => {
+      const chunks = await splitter.splitText(pythonSource, "text/x-python");
+
+      const header = chunkWith(chunks, "Retries failed requests");
+      expect(header.section.path).toEqual(["RetryPolicy"]);
+      expect(header.types).toEqual(["code"]);
+      for (const text of [
+        "class RetryPolicy:",
+        "MAX_ATTEMPTS = 3",
+        "base_delay_ms = 200",
+      ]) {
+        expect.soft(header.content, text).toContain(text);
+      }
+    });
+
+    it("keeps the decorators of a Python class and function in the chunk of their declaration", async () => {
+      const code = `import os
+
+
+@dataclass(frozen=True)
+@final
+class Point:
+    x = 1
+
+    @property
+    def norm(self):
+        return self.x
+
+
+# Cached lookups.
+@cache
+def lookup(key):
+    return key
+`;
+      const chunks = await splitter.splitText(code, "text/x-python");
+
+      const point = chunkWith(chunks, "@dataclass(frozen=True)");
+      expect(point.section.path).toEqual(["Point"]);
+      expect(point.types).toEqual(["code"]);
+      expect(point.content).toContain("@final\nclass Point:");
+      const norm = chunkWith(chunks, "@property");
+      expect(norm.section.path).toEqual(["Point", "norm"]);
+      expect(norm.content).toContain("@property\n    def norm(self):");
+      const lookup = chunkWith(chunks, "@cache");
+      expect(lookup.section.path).toEqual(["lookup"]);
+      expect(lookup.content).toContain("# Cached lookups.\n@cache\ndef lookup(key):");
+      expect(
+        chunks.filter((c) => c.section.path.length === 0 && c.content.includes("@")),
+      ).toEqual([]);
+      expect(chunks.map((c) => c.content).join("")).toBe(code);
+    });
+
+    it("opens a nested decorated Python class with the empty anchor before its decorators", async () => {
+      const code = `class Outer:
+    x = 1
+
+    @dataclass
+    @final
+    class Inner:
+        y = 2
+
+        def run(self):
+            pass
+`;
+      const chunks = await splitter.splitText(code, "text/x-python");
+
+      const anchor = chunks.findIndex((c) => c.types.includes("structural"));
+      expect(chunks[anchor].section.path).toEqual(["Outer", "Inner"]);
+      expect(chunks[anchor].content).toBe("");
+      expect(chunks[anchor + 1].section.path).toEqual(["Outer", "Inner"]);
+      expect(chunks[anchor + 1].content.trimStart().startsWith("@dataclass")).toBe(true);
+      expect(chunks.map((c) => c.content).join("")).toBe(code);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+    });
+
+    it("keeps the imports of a Python module in a chunk that search can find", async () => {
+      const chunks = await splitter.splitText(pythonSource, "text/x-python");
+
+      expect(chunkWith(chunks, "import os").types).toEqual(["code"]);
+      expect(chunkWith(chunks, "from typing import Dict").types).toEqual(["code"]);
+    });
+
+    it("keeps the docstring and field of a nested Python class in a chunk that search can find", async () => {
+      const chunks = await splitter.splitText(pythonSource, "text/x-python");
+
+      const header = chunkWith(chunks, "Delay curve between attempts.");
+      expect(header.section.path).toEqual(["RetryPolicy", "Backoff"]);
+      expect(header.types).toEqual(["code"]);
+      expect(header.content).toContain("factor = 2");
+    });
+
+    it("opens a nested Python class with an empty structural chunk", async () => {
+      const chunks = await splitter.splitText(pythonSource, "text/x-python");
+
+      const structural = chunks.filter((c) => c.types.includes("structural"));
+      expect(structural.map((c) => [c.section.path.join("."), c.content])).toEqual([
+        ["RetryPolicy.Backoff", ""],
+      ]);
+    });
+
+    it("splits Python source into chunks that rebuild it and stay within the max size", async () => {
+      const chunks = await splitter.splitText(pythonSource, "text/x-python");
+
+      expect(chunks.map((c) => c.content).join("")).toBe(pythonSource);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+    });
+
+    it("leaves a top-level class without a structural chunk", async () => {
+      const chunks = await splitter.splitText(
+        "export class Plain {\n  value = 1;\n\n  run(): void {}\n}\n",
+        "text/typescript",
+      );
+
+      expect(chunks.filter((c) => c.types.includes("structural"))).toEqual([]);
+    });
+  });
+
+  describe("Go", () => {
+    const goSource = `// Package inventory keeps track of warehouse items.
+package inventory
+
+import (
+\t"errors"
+\t"fmt"
+)
+
+// ErrFull is returned when the inventory has no room left.
+var ErrFull = errors.New("inventory full")
+
+// Kind classifies an item.
+type Kind int
+
+const (
+\t// Tool is a hand tool.
+\tTool Kind = iota
+\t// Part is a spare part.
+\tPart
+)
+
+// Inventory holds items.
+// It is not safe for concurrent use.
+type Inventory[T fmt.Stringer] struct {
+\titems []T
+\tlimit int
+}
+
+// New creates an empty inventory.
+func New[T fmt.Stringer](limit int) *Inventory[T] {
+\treturn &Inventory[T]{limit: limit}
+}
+
+// Add stores an item.
+func (inv *Inventory[T]) Add(item T) error {
+\tif len(inv.items) >= inv.limit {
+\t\treturn ErrFull
+\t}
+\taudit := func() { fmt.Println("added", item) }
+\taudit()
+\tinv.items = append(inv.items, item)
+\treturn nil
+}
+
+// Len returns the number of items.
+func (inv Inventory[T]) Len() int {
+\treturn len(inv.items)
+}
+`;
+
+    it("gives each declaration its own chunk, with methods named after their receiver", async () => {
+      const chunks = await splitter.splitText(goSource, "text/x-go");
+
+      const paths = chunks.map((c) => c.section.path.join("."));
+      expect(paths).toEqual([
+        "", // package comment, package clause and imports
+        "ErrFull",
+        "Kind",
+        "Tool, Part",
+        "Inventory",
+        "New",
+        "Inventory.Add",
+        "Inventory.Len",
+      ]);
+      expect(chunks.map((c) => c.section.level)).toEqual([0, 1, 1, 1, 1, 1, 1, 1]);
+    });
+
+    it("starts a declaration's chunk with its doc comment", async () => {
+      const chunks = await splitter.splitText(goSource, "text/x-go");
+
+      const chunkOf = (path: string) =>
+        chunks.find((c) => c.section.path.join(".") === path)?.content.trimStart();
+      expect(chunkOf("Inventory")?.startsWith("// Inventory holds items.\n//")).toBe(
+        true,
+      );
+      expect(chunkOf("Inventory.Add")?.startsWith("// Add stores an item.\nfunc")).toBe(
+        true,
+      );
+      expect(chunkOf("Tool, Part")?.startsWith("const (")).toBe(true);
+      expect(chunkOf("")?.startsWith("// Package inventory")).toBe(true);
+      expect(chunkOf("")).not.toContain("ErrFull");
+    });
+
+    it("keeps function literals inside their function's chunk", async () => {
+      const chunks = await splitter.splitText(goSource, "text/x-go");
+
+      const add = chunks.filter((c) => c.section.path.join(".") === "Inventory.Add");
+      expect(add).toHaveLength(1);
+      expect(add[0].content).toContain("audit := func()");
+    });
+
+    it("types every chunk as content, so each declaration can be a search match", async () => {
+      const chunks = await splitter.splitText(goSource, "text/x-go");
+
+      for (const chunk of chunks) {
+        expect.soft(chunk.types, chunk.section.path.join(".")).toEqual(["code"]);
+      }
+    });
+
+    it("reconstructs the file from its chunks and keeps every chunk within the max size", async () => {
+      const chunks = await splitter.splitText(goSource, "text/x-go");
+
+      expect(chunks.map((c) => c.content).join("")).toBe(goSource);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+    });
+
+    it("splits a function longer than the max size and keeps the pieces in the function's path", async () => {
+      const statements = Array.from(
+        { length: 80 },
+        (_, i) => `\ttotal += compute(${i}, "step ${i}")`,
+      );
+      const source = [
+        "package batch",
+        "",
+        "// Run adds up every step.",
+        "func (b *Batch) Run() int {",
+        "\ttotal := 0",
+        ...statements,
+        "\treturn total",
+        "}",
+        "",
+      ].join("\n");
+
+      const chunks = await splitter.splitText(source, "text/x-go");
+
+      const runChunks = chunks.filter((c) => c.section.path.join(".") === "Batch.Run");
+      expect(source.length).toBeGreaterThan(mockConfig.maxChunkSize);
+      expect(runChunks.length).toBeGreaterThan(1);
+      expect(runChunks[0].content.trimStart().startsWith("// Run adds up")).toBe(true);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+      expect(chunks.map((c) => c.content).join("")).toBe(source);
+    });
+
+    it("uses the declarations around a syntax error", async () => {
+      const source = [
+        "package broken",
+        "",
+        "func Ok() {}",
+        "",
+        "func Bad( {",
+        "\tx := ;",
+        "}",
+        "",
+        "func AlsoOk() {}",
+        "",
+      ].join("\n");
+
+      const chunks = await splitter.splitText(source, "text/x-go");
+
+      expect(chunks.map((c) => c.content).join("")).toBe(source);
+      const paths = chunks.map((c) => c.section.path.join("."));
+      expect(paths).toContain("Ok");
+      expect(paths).toContain("AlsoOk");
+    });
+  });
+
+  describe("Java", () => {
+    const javaSource = `package org.example.inventory;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Keeps track of the items in a warehouse.
+ */
+@SuppressWarnings("unused")
+public class Inventory {
+  private static final int LIMIT = 100;
+
+  private final List<String> items = new ArrayList<>();
+
+  static {
+    System.out.println("inventory loaded");
+  }
+
+  /** Creates an empty inventory. */
+  public Inventory() {}
+
+  /**
+   * Adds an item.
+   *
+   * @param name the item name
+   * @return true when the item was added
+   */
+  @Deprecated
+  public <T extends CharSequence> boolean add(T name) {
+    if (items.size() >= LIMIT) {
+      return false;
+    }
+    Runnable audit = () -> System.out.println("added " + name);
+    audit.run();
+    return items.add(name.toString());
+  }
+
+  public enum Kind {
+    TOOL,
+    PART;
+
+    boolean isTool() {
+      return this == TOOL;
+    }
+  }
+
+  public record Entry(String name, Kind kind) {
+    Entry {
+      if (name == null) {
+        throw new IllegalArgumentException("name");
+      }
+    }
+  }
+
+  interface Visitor {
+    void visit(String item);
+  }
+
+  public void accept(Visitor visitor) {
+    for (String item : items) {
+      visitor.visit(item);
+    }
+  }
+}
+`;
+
+    it("gives each declaration its own chunk with the enclosing types in its path", async () => {
+      const chunks = await splitter.splitText(javaSource, "text/x-java-source");
+
+      const paths = chunks
+        .filter((c) => c.content !== "")
+        .map((c) => c.section.path.join("."));
+      expect(paths).toEqual([
+        "", // package and imports
+        "Inventory", // Javadoc, annotation, header, fields, static initializer
+        "Inventory.Inventory", // constructor
+        "Inventory.add",
+        "Inventory.Kind", // header and constants
+        "Inventory.Kind.isTool",
+        "Inventory.Kind",
+        "Inventory.Entry",
+        "Inventory.Entry.Entry",
+        "Inventory.Entry",
+        "Inventory.Visitor",
+        "Inventory.Visitor.visit",
+        "Inventory.Visitor",
+        "Inventory.accept",
+        "Inventory",
+      ]);
+    });
+
+    it("starts a declaration's chunk with its Javadoc and annotations", async () => {
+      const chunks = await splitter.splitText(javaSource, "text/x-java-source");
+
+      const classChunk = chunks.find(
+        (c) => c.section.path.join(".") === "Inventory" && c.content !== "",
+      );
+      expect(classChunk?.content.startsWith("/**\n * Keeps track")).toBe(true);
+      expect(classChunk?.content).toContain('@SuppressWarnings("unused")');
+      const addChunk = chunks.find((c) => c.section.path.join(".") === "Inventory.add");
+      expect(addChunk?.content.trimStart().startsWith("/**\n   * Adds an item.")).toBe(
+        true,
+      );
+      expect(addChunk?.content).toContain("@Deprecated");
+      expect(addChunk?.content).toContain("audit.run();");
+    });
+
+    it("leaves the chunks of top-level types and methods without a structural chunk", async () => {
+      const chunks = await splitter.splitText(javaSource, "text/x-java-source");
+
+      const structuralPaths = chunks
+        .filter((c) => c.types.includes("structural"))
+        .map((c) => c.section.path.join("."));
+      expect(structuralPaths).not.toContain("Inventory");
+      expect(structuralPaths).not.toContain("Inventory.add");
+      expect(structuralPaths).not.toContain("");
+    });
+
+    it("opens each nested type with an empty structural chunk", async () => {
+      const chunks = await splitter.splitText(javaSource, "text/x-java-source");
+
+      const structural = chunks.filter((c) => c.types.includes("structural"));
+      expect(structural.map((c) => [c.section.path.join("."), c.content])).toEqual([
+        ["Inventory.Kind", ""],
+        ["Inventory.Entry", ""],
+        ["Inventory.Visitor", ""],
+      ]);
+      expect(structural.every((c) => c.types.includes("code"))).toBe(true);
+    });
+
+    it("keeps the one-line Javadoc of a nested type in a chunk that search can find", async () => {
+      const source = `public class Outer {
+  /** Builder for Outer instances with retry support. */
+  public static final class Builder {
+    private int retries = 3;
+
+    public Builder retries(int r) { this.retries = r; return this; }
+  }
+}
+`;
+
+      const chunks = await splitter.splitText(source, "text/x-java-source");
+
+      const javadoc = chunks.find((c) => c.content.includes("retry support"));
+      expect(javadoc?.section.path).toEqual(["Outer", "Builder"]);
+      expect(javadoc?.types).toEqual(["code"]);
+    });
+
+    it("keeps a field on the first line of a nested type in a chunk that search can find", async () => {
+      const source = `class Outer {
+  static class Inner { static final int LIMIT = 10;
+    void run() {}
+  }
+}
+`;
+
+      const chunks = await splitter.splitText(source, "text/x-java-source");
+
+      const limit = chunks.find((c) => c.content.includes("LIMIT"));
+      expect(limit?.section.path).toEqual(["Outer", "Inner"]);
+      expect(limit?.types).toEqual(["code"]);
+    });
+
+    it("keeps a nested type on one line in a chunk that search can find", async () => {
+      const code =
+        "class Outer {\n  record Pair(int left, int right) {}\n  void run() {}\n}\n";
+
+      const chunks = await splitter.splitText(code, "text/x-java-source");
+
+      const pair = chunks.find((c) => c.content.includes("record Pair"));
+      expect(pair?.section.path).toEqual(["Outer", "Pair"]);
+      expect(pair?.types).toEqual(["code"]);
+    });
+
+    it("keeps the Javadoc, fields and constants of types in chunks that are not structural", async () => {
+      const source = `/**
+ * Connection settings.
+ */
+public class Settings {
+  /** The default timeout in milliseconds. */
+  public static final int DEFAULT_TIMEOUT = 5000;
+
+  /** Name of the profile in use. */
+  private String profile = "default";
+
+  public String profile() {
+    return profile;
+  }
+
+  /**
+   * Retry policy.
+   */
+  static class Retry {
+    /** How often to retry. */
+    int attempts = 3;
+
+    void reset() {
+      attempts = 3;
+    }
+  }
+}
+`;
+
+      const chunks = await splitter.splitText(source, "text/x-java-source");
+
+      const searchable = chunks.filter((c) => !c.types.includes("structural"));
+      for (const text of [
+        "Connection settings.",
+        "The default timeout in milliseconds.",
+        "DEFAULT_TIMEOUT = 5000",
+        "Name of the profile in use.",
+        "Retry policy.",
+        "static class Retry",
+        "How often to retry.",
+        "int attempts = 3;",
+      ]) {
+        expect
+          .soft(
+            searchable.some((c) => c.content.includes(text)),
+            text,
+          )
+          .toBe(true);
+      }
+      expect(chunks.map((c) => c.content).join("")).toBe(source);
+    });
+
+    it("keeps the path of a nested type's chunks, anchor included", async () => {
+      const source = `class Outer {
+  /**
+   * Nested.
+   */
+  static class Inner {
+    int count;
+
+    void run() {}
+  }
+}
+`;
+
+      const chunks = await splitter.splitText(source, "text/x-java-source");
+
+      expect(
+        chunks.map((c) => [c.section.path.join("."), c.types.includes("structural")]),
+      ).toEqual([
+        ["Outer", false],
+        ["Outer.Inner", true],
+        ["Outer.Inner", false],
+        ["Outer.Inner.run", false],
+        ["Outer.Inner", false],
+        ["Outer", false],
+      ]);
+    });
+
+    it("reconstructs the file from its chunks and keeps every chunk within the max size", async () => {
+      const chunks = await splitter.splitText(javaSource, "text/x-java-source");
+
+      expect(chunks.map((c) => c.content).join("")).toBe(javaSource);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+    });
+
+    it("splits a method longer than the max size and keeps the pieces in the method's path", async () => {
+      const statements = Array.from(
+        { length: 80 },
+        (_, i) => `    total += compute(${i}, "step ${i}");`,
+      );
+      const source = [
+        "class Batch {",
+        "  long run() {",
+        "    long total = 0;",
+        ...statements,
+        "    return total;",
+        "  }",
+        "}",
+        "",
+      ].join("\n");
+
+      const chunks = await splitter.splitText(source, "text/x-java-source");
+
+      const runChunks = chunks.filter((c) => c.section.path.join(".") === "Batch.run");
+      expect(source.length).toBeGreaterThan(mockConfig.maxChunkSize);
+      expect(runChunks.length).toBeGreaterThan(1);
+      for (const chunk of chunks) {
+        expect.soft(chunk.content.length).toBeLessThanOrEqual(mockConfig.maxChunkSize);
+      }
+      expect(chunks.map((c) => c.content).join("")).toBe(source);
+    });
+
+    it("uses the declarations around a syntax error", async () => {
+      const source = [
+        "class Broken {",
+        "  void ok() {}",
+        "  void bad( {",
+        "    int x = ;",
+        "  }",
+        "}",
+        "",
+      ].join("\n");
+
+      const chunks = await splitter.splitText(source, "text/x-java-source");
+
+      expect(chunks.map((c) => c.content).join("")).toBe(source);
+      expect(chunks.some((c) => c.section.path.join(".") === "Broken.ok")).toBe(true);
     });
   });
 });

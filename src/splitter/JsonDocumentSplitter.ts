@@ -1,17 +1,23 @@
 /**
- * JsonDocumentSplitter - Concatenation-friendly JSON document splitting.
+ * JsonDocumentSplitter - Size-aware, concatenation-friendly JSON document splitting.
  *
- * Creates minimal, concatenable chunks that form valid JSON when combined.
- * Each chunk is a building block: opening braces, individual properties with proper commas,
- * nested structures, and closing braces. Designed to work with GreedySplitter for optimization.
+ * Creates concatenable chunks that form valid JSON when combined, with each chunk
+ * carrying the `{level, path}` of the node it holds.
  *
  * Algorithm:
- * 1. Create opening structure chunks (braces/brackets)
- * 2. Create individual property/element chunks with proper punctuation
+ * 1. A node (object, array or property with an object or array value) that fits within
+ *    the preferred chunk size, with its indentation and comma, becomes one chunk. When a
+ *    node does not fit with its key but the value alone does, the key is folded into the
+ *    value's chunk as long as the result stays within the maximum chunk size.
+ * 2. A larger node keeps the structural chunks: an opening chunk, its children and a
+ *    closing chunk. Runs of adjacent children that are each one chunk are merged up to
+ *    the preferred chunk size and take the parent's path.
  * 3. Process nested structures recursively up to maxDepth
- * 4. Maintain proper indentation and hierarchical paths
- * 5. Let GreedySplitter handle size optimization
- * 6. Fall back to text-based chunking if maxChunks limit is exceeded or maxDepth is reached
+ * 4. Fall back to text-based chunking if the maxChunks limit is exceeded or maxDepth is reached
+ * 5. Keep every chunk bounded by the maximum chunk size, not by the input: a property key that
+ *    is longer is cut with the text splitter, and content that does not parse is cut at line
+ *    boundaries. The structural punctuation the layout adds to a value (indentation and a
+ *    trailing comma) can still take a chunk a few characters over the limit.
  */
 
 import { defaults } from "../utils/config";
@@ -57,6 +63,8 @@ export class JsonDocumentSplitter implements DocumentSplitter {
   private maxDepth: number;
   private maxChunks: number;
   private maxChunkSize: number;
+  /** Size up to which a node stays in one chunk and sibling chunks are merged. */
+  private fitSize: number;
   private textFallbackSplitter: TextDocumentSplitter;
 
   constructor(config: SplitterConfig, options: JsonDocumentSplitterOptions = {}) {
@@ -70,6 +78,7 @@ export class JsonDocumentSplitter implements DocumentSplitter {
     this.maxChunks =
       options.maxChunks ?? config.json?.maxChunks ?? defaults.splitter.json.maxChunks;
     this.maxChunkSize = options.maxChunkSize ?? config.maxChunkSize;
+    this.fitSize = Math.min(config.preferredChunkSize, this.maxChunkSize);
 
     const textSplitterConfig = { ...config };
     if (options.maxChunkSize) {
@@ -94,17 +103,80 @@ export class JsonDocumentSplitter implements DocumentSplitter {
 
       return chunks;
     } catch {
-      // If JSON parsing fails, create a single chunk with the raw content
-      return [
-        {
-          types: ["code"],
-          content: content.trim(),
-          section: {
-            level: 1,
-            path: ["invalid-json"],
-          },
-        },
-      ];
+      // Content that does not parse (a truncated document, a stray character, JSON with
+      // comments) is cut into pieces that stay below the limit and can be embedded
+      return this.cutUnparsable(content.trim()).map((piece) => ({
+        types: ["code"] as const,
+        content: piece,
+        section: { level: 1, path: ["invalid-json"] },
+      }));
+    }
+  }
+
+  /**
+   * Cuts text that does not parse as JSON into pieces of at most `fitSize` characters. The
+   * text is cut at line boundaries and the lines are merged up to that size; a line that is
+   * longer than a piece is cut after its last space within the room that is left, or hard.
+   * The pieces joined in order give `text` back.
+   */
+  private cutUnparsable(text: string): string[] {
+    const pieces: string[] = [];
+    let current = "";
+    const flush = () => {
+      if (current.length > 0) pieces.push(current);
+      current = "";
+    };
+
+    for (const line of text.split(/(?<=\n)/)) {
+      let rest = line;
+      while (current.length + rest.length > this.fitSize) {
+        if (rest.length <= this.fitSize || current.length >= this.fitSize) {
+          flush(); // the rest of the line fits an empty piece
+          continue;
+        }
+        const cut = this.cutPoint(rest, this.fitSize - current.length);
+        current += rest.slice(0, cut);
+        rest = rest.slice(cut);
+        flush();
+      }
+      current += rest;
+    }
+    flush();
+    return pieces;
+  }
+
+  /** Length of the first part of `text` that is cut to fill `room` characters (at least 1). */
+  private cutPoint(text: string, room: number): number {
+    const afterSpace = text.lastIndexOf(" ", room - 1) + 1;
+    if (afterSpace > room / 2) return afterSpace;
+    // A hard cut must not separate the two halves of a surrogate pair
+    const high = text.charCodeAt(room - 1);
+    return room > 1 && high >= 0xd800 && high <= 0xdbff ? room - 1 : room;
+  }
+
+  /**
+   * Emits `content` as one chunk, or as text pieces of at most `maxChunkSize` characters
+   * when it is longer. Every piece carries the given level and path. The pieces joined in
+   * order give `content` back, except for its leading indentation, which a cut drops; the
+   * indentation of JSON carries no meaning, and it keeps a piece from being only whitespace.
+   */
+  private async pushText(
+    chunks: Chunk[],
+    content: string,
+    path: string[],
+    level: number,
+  ): Promise<void> {
+    if (content.length <= this.maxChunkSize) {
+      chunks.push({ types: ["code"], content, section: { level, path: [...path] } });
+      return;
+    }
+    const textChunks = await this.textFallbackSplitter.splitText(content.trimStart());
+    for (const textChunk of textChunks) {
+      chunks.push({
+        types: ["code"],
+        content: textChunk.content,
+        section: { level, path: [...path] },
+      });
     }
   }
 
@@ -116,6 +188,15 @@ export class JsonDocumentSplitter implements DocumentSplitter {
     chunks: Chunk[],
     isLastItem: boolean,
   ): Promise<void> {
+    // A node that fits stays in one chunk
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      this.pushIfFits(value, undefined, path, level, indentLevel, chunks, isLastItem)
+    ) {
+      return;
+    }
+
     // Check if we've exceeded the maximum depth
     if (level > this.maxDepth) {
       // Switch to simple text-based representation for deep nesting
@@ -151,12 +232,16 @@ export class JsonDocumentSplitter implements DocumentSplitter {
     });
 
     // Process each array element
+    const bodyStart = chunks.length;
+    const groups: number[] = [];
     for (let index = 0; index < array.length; index++) {
       const item = array[index];
       const isLast = index === array.length - 1;
       const itemPath = [...path, `[${index}]`];
+      groups.push(chunks.length);
       await this.processValue(item, itemPath, level + 1, indentLevel + 1, chunks, isLast);
     }
+    this.mergeRuns(chunks, bodyStart, groups, path, level);
 
     // Closing bracket chunk
     chunks.push({
@@ -186,10 +271,13 @@ export class JsonDocumentSplitter implements DocumentSplitter {
     });
 
     // Process each property
+    const bodyStart = chunks.length;
+    const groups: number[] = [];
     for (let index = 0; index < entries.length; index++) {
       const [key, value] = entries[index];
       const isLast = index === entries.length - 1;
       const propertyPath = [...path, key];
+      groups.push(chunks.length);
       await this.processProperty(
         key,
         value,
@@ -200,6 +288,7 @@ export class JsonDocumentSplitter implements DocumentSplitter {
         isLast,
       );
     }
+    this.mergeRuns(chunks, bodyStart, groups, path, level);
 
     // Closing brace chunk
     chunks.push({
@@ -221,31 +310,41 @@ export class JsonDocumentSplitter implements DocumentSplitter {
     const indent = this.getIndent(indentLevel);
 
     if (typeof value === "object" && value !== null) {
+      // A property that fits stays in one chunk
+      if (this.pushIfFits(value, key, path, level, indentLevel, chunks, isLastProperty)) {
+        return;
+      }
+
       // For complex values (objects/arrays), create a property opening chunk
-      chunks.push({
-        types: ["code"],
-        content: `${indent}"${key}": `,
-        section: { level, path },
-      });
+      // A key longer than the maximum chunk size is cut into pieces.
+      const keyIndex = chunks.length;
+      await this.pushText(chunks, `${indent}${JSON.stringify(key)}: `, path, level);
+      const keyEnd = chunks.length;
 
       // Process the complex value (it handles its own comma)
       await this.processValue(value, path, level, indentLevel, chunks, isLastProperty);
+
+      // A value that came as one chunk takes a key that is one chunk along instead of leaving it alone
+      if (keyEnd === keyIndex + 1 && chunks.length === keyEnd + 1) {
+        const [keyChunk, valueChunk] = chunks.slice(keyIndex);
+        const merged = keyChunk.content + valueChunk.content.slice(indent.length);
+        if (valueChunk.content.startsWith(indent) && merged.length <= this.maxChunkSize) {
+          chunks.splice(keyIndex, 2, { ...valueChunk, content: merged });
+        }
+      }
     } else {
       // For primitive values, create a complete property chunk and ensure it respects max chunk size
       const comma = isLastProperty ? "" : ",";
       const formattedValue = JSON.stringify(value);
-      const fullContent = `${indent}"${key}": ${formattedValue}${comma}`;
+      const fullContent = `${indent}${JSON.stringify(key)}: ${formattedValue}${comma}`;
 
       if (fullContent.length > this.maxChunkSize) {
         // Use text splitter for oversized primitive values while keeping property context
         const textChunks = await this.textFallbackSplitter.splitText(formattedValue);
 
-        // Emit property prefix once, then split value across chunks
-        chunks.push({
-          types: ["code"],
-          content: `${indent}"${key}": `,
-          section: { level, path },
-        });
+        // Emit property prefix once (cut if the key is longer than the limit), then split
+        // value across chunks
+        await this.pushText(chunks, `${indent}${JSON.stringify(key)}: `, path, level);
 
         textChunks.forEach((textChunk, index) => {
           const isLastChunk = index === textChunks.length - 1;
@@ -306,6 +405,103 @@ export class JsonDocumentSplitter implements DocumentSplitter {
     }
   }
 
+  /**
+   * Emits a node as one chunk when it fits within the preferred chunk size.
+   *
+   * @param key Property name when the node is an object property, otherwise undefined.
+   * @returns Whether the node was emitted.
+   */
+  private pushIfFits(
+    value: JsonValue,
+    key: string | undefined,
+    path: string[],
+    level: number,
+    indentLevel: number,
+    chunks: Chunk[],
+    isLastItem: boolean,
+  ): boolean {
+    const indent = this.getIndent(indentLevel);
+    const serialized = this.serialize(value, indent);
+    const prefix = key === undefined ? "" : `${JSON.stringify(key)}: `;
+    const content = `${indent}${prefix}${serialized}${isLastItem ? "" : ","}`;
+    if (content.length > this.fitSize) {
+      return false;
+    }
+    chunks.push({ types: ["code"], content, section: { level, path: [...path] } });
+    return true;
+  }
+
+  /** Serializes a value, indenting every line after the first by `indent`. */
+  private serialize(value: JsonValue, indent: string): string {
+    if (!this.preserveFormatting) {
+      return JSON.stringify(value);
+    }
+    return JSON.stringify(value, null, 2).split("\n").join(`\n${indent}`);
+  }
+
+  /**
+   * Merges runs of adjacent children that are one chunk each into chunks of up to
+   * `fitSize` characters. A merged chunk takes the parent's path and level; a child that
+   * stays alone keeps its own.
+   *
+   * @param bodyStart Index of the first child chunk in `chunks`.
+   * @param groups Index in `chunks` where each child's chunks start.
+   */
+  private mergeRuns(
+    chunks: Chunk[],
+    bodyStart: number,
+    groups: number[],
+    parentPath: string[],
+    parentLevel: number,
+  ): void {
+    const bodyEnd = chunks.length;
+    const separator = this.preserveFormatting ? "\n" : "";
+    const merged: Chunk[] = [];
+    let run: Chunk[] = [];
+    let runLength = 0;
+
+    const flush = () => {
+      if (run.length === 1) {
+        merged.push(run[0]);
+      } else if (run.length > 1) {
+        merged.push({
+          types: ["code"],
+          content: run.map((chunk) => chunk.content).join(separator),
+          section: { level: parentLevel, path: [...parentPath] },
+        });
+      }
+      run = [];
+      runLength = 0;
+    };
+
+    for (let i = 0; i < groups.length; i++) {
+      const start = groups[i];
+      const end = i + 1 < groups.length ? groups[i + 1] : bodyEnd;
+      if (end - start !== 1) {
+        flush();
+        // Iterative append: spreading a huge slice throws RangeError
+        for (let j = start; j < end; j++) {
+          merged.push(chunks[j]);
+        }
+        continue;
+      }
+      const child = chunks[start];
+      const withSeparator = child.content.length + separator.length;
+      if (run.length > 0 && runLength + withSeparator > this.fitSize) {
+        flush();
+      }
+      runLength += run.length > 0 ? withSeparator : child.content.length;
+      run.push(child);
+    }
+    flush();
+
+    // The body is the tail of `chunks`: truncate and append without spreading
+    chunks.length = bodyStart;
+    for (const chunk of merged) {
+      chunks.push(chunk);
+    }
+  }
+
   private getIndent(level: number): string {
     return this.preserveFormatting ? "  ".repeat(level) : "";
   }
@@ -351,13 +547,14 @@ export class JsonDocumentSplitter implements DocumentSplitter {
       const textChunks = await this.textFallbackSplitter.splitText(serialized);
 
       // Add each text chunk with the current path information
-      for (const textChunk of textChunks) {
+      textChunks.forEach((textChunk, index) => {
+        const isLastChunk = index === textChunks.length - 1;
         chunks.push({
           types: ["code"],
-          content: textChunk.content,
+          content: `${textChunk.content}${isLastChunk ? comma : ""}`,
           section: { level, path: [...path] },
         });
-      }
+      });
     } else {
       // Content is small enough, add as single chunk
       chunks.push({

@@ -224,7 +224,12 @@ export class MimeTypeUtils {
     for (let i = 1; i < parts.length; i++) {
       const param = parts[i];
       if (param.toLowerCase().startsWith("charset=")) {
-        charset = param.substring("charset=".length).toLowerCase();
+        let value = param.substring("charset=".length).trim();
+        // RFC 9110 allows a quoted-string value: charset="utf-8"
+        if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+          value = value.slice(1, -1);
+        }
+        charset = value.toLowerCase();
         break;
       }
     }
@@ -524,6 +529,7 @@ export class MimeTypeUtils {
 
       // JVM languages
       "text/x-java": "java",
+      "text/x-java-source": "java", // what the mime package returns for .java
       "text/x-kotlin": "kotlin",
       "text/x-scala": "scala",
       "text/x-groovy": "groovy",

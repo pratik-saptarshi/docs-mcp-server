@@ -241,6 +241,8 @@ describe("MimeTypeUtils", () => {
       { path: "main.nim", mimeType: "text/x-nim", language: "nim" },
 
       // JVM languages
+      { path: "Main.java", mimeType: "text/x-java-source", language: "java" },
+      { path: null, mimeType: "text/x-java", language: "java" },
       { path: "Main.kt", mimeType: "text/x-kotlin", language: "kotlin" },
       { path: "build.kts", mimeType: "text/x-kotlin", language: "kotlin" },
       { path: "Main.scala", mimeType: "text/x-scala", language: "scala" },
@@ -445,6 +447,11 @@ describe("MimeTypeUtils", () => {
         [
           "Text/Plain; format=flowed; Charset=ISO-8859-1",
           { mimeType: "text/plain", charset: "iso-8859-1" },
+        ],
+        // Quoted-string parameter values are unquoted (RFC 9110)
+        [
+          'text/html; charset="ISO-8859-1"',
+          { mimeType: "text/html", charset: "iso-8859-1" },
         ],
         ["application/json", { mimeType: "application/json" }],
         ["", { mimeType: "application/octet-stream" }],

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EventBusService } from "../events";
+import { EventBusService, EventType } from "../events";
+import type { ScrapeResult } from "../scraper/types";
 import type { AppConfig } from "../utils/config";
 import { loadConfig } from "../utils/config";
 import { DocumentManagementService } from "./DocumentManagementService";
@@ -8,6 +9,7 @@ import {
   AmbiguousPageInStoreError,
   LibraryNotFoundInStoreError,
   PageNotFoundInStoreError,
+  StoreError,
   VersionNotFoundInStoreError,
 } from "./errors";
 import { VersionStatus } from "./types";
@@ -90,6 +92,64 @@ describe("DocumentManagementService", () => {
     });
   });
 
+  describe("restoreVersionStatusIfQueued", () => {
+    let eventBus: EventBusService;
+    let service: DocumentManagementService;
+    let libraryChanges: number;
+
+    beforeEach(async () => {
+      eventBus = new EventBusService();
+      service = new DocumentManagementService(eventBus, appConfig);
+      await service.initialize();
+      libraryChanges = 0;
+      eventBus.on(EventType.LIBRARY_CHANGE, () => {
+        libraryChanges += 1;
+      });
+    });
+
+    afterEach(async () => {
+      await service.shutdown();
+    });
+
+    it("restores the previous status, reports the change, and announces it", async () => {
+      const claim = await service.claimVersion("react", "19.0.0", "replace", {
+        markQueued: true,
+      });
+      if (!claim.previousStatus) {
+        throw new Error("a markQueued claim carries a previous status");
+      }
+
+      const changed = await service.restoreVersionStatusIfQueued(
+        claim.versionId,
+        claim.previousStatus,
+      );
+
+      expect(changed).toBe(true);
+      expect(libraryChanges).toBe(1);
+    });
+
+    it("reports no change and announces nothing once the version is no longer queued", async () => {
+      const claim = await service.claimVersion("react", "19.0.0", "replace", {
+        markQueued: true,
+      });
+      if (!claim.previousStatus) {
+        throw new Error("a markQueued claim carries a previous status");
+      }
+      await service.restoreVersionStatusIfQueued(claim.versionId, claim.previousStatus);
+      expect(libraryChanges).toBe(1);
+
+      // The row is back at its previous status, so a second restore finds
+      // nothing queued to put back.
+      const changed = await service.restoreVersionStatusIfQueued(
+        claim.versionId,
+        claim.previousStatus,
+      );
+
+      expect(changed).toBe(false);
+      expect(libraryChanges).toBe(1);
+    });
+  });
+
   describe("exists", () => {
     it("treats a missing version as the unversioned documentation", async () => {
       await addPage("test-lib", "", "https://x.dev/page");
@@ -126,6 +186,54 @@ describe("DocumentManagementService", () => {
         docService.removeAllDocuments("test-lib", "1.0.0"),
       ).resolves.toBeUndefined();
       expect(await docService.exists("test-lib", "1.0.0")).toBe(false);
+    });
+  });
+
+  describe("addScrapeResultByVersionId", () => {
+    // No version in the fresh store carries this ID.
+    const unknownVersionId = 999_999;
+
+    /** Builds a scrape result holding one chunk per entry in `chunks`. */
+    function resultWith(chunks: string[]): ScrapeResult {
+      return {
+        url: "https://example.com/page",
+        title: "Page Title",
+        sourceContentType: "text/markdown",
+        contentType: "text/markdown",
+        textContent: "",
+        links: [],
+        errors: [],
+        chunks: chunks.map((content, index) => ({
+          types: ["text"],
+          content,
+          section: { level: 1, path: [`section${index}`] },
+        })),
+      };
+    }
+
+    it("rejects content for an unknown version id instead of recreating the version", async () => {
+      const error = (await docService
+        .addScrapeResultByVersionId(unknownVersionId, 1, resultWith(["content"]))
+        .catch((e) => e)) as StoreError;
+
+      expect(error).toBeInstanceOf(StoreError);
+      expect(error.message).toBe(
+        "Cannot add processed content to unknown version ID: 999999",
+      );
+    });
+
+    it("checks the version exists before skipping a result with no chunks", async () => {
+      // The existence check deliberately runs first: a write to a claimed
+      // version that has since been removed fails loudly instead of being
+      // silently skipped by the empty-chunks early return.
+      const error = (await docService
+        .addScrapeResultByVersionId(unknownVersionId, 1, resultWith([]))
+        .catch((e) => e)) as StoreError;
+
+      expect(error).toBeInstanceOf(StoreError);
+      expect(error.message).toBe(
+        "Cannot add processed content to unknown version ID: 999999",
+      );
     });
   });
 

@@ -1,9 +1,9 @@
 import https from "node:https";
 import axios, { type AxiosError, type AxiosRequestConfig } from "axios";
-import { CancellationError } from "../../pipeline/errors";
 import { ScraperAccessPolicy } from "../../utils/accessPolicy";
 import type { AppConfig } from "../../utils/config";
 import {
+  CancellationError,
   ChallengeError,
   HttpStatusError,
   RedirectError,
@@ -36,6 +36,27 @@ const MAX_REDIRECTS = 5;
  * throttled again.
  */
 const THROTTLE_DELAY_FACTOR = 5;
+
+/**
+ * Protocols offered during the TLS handshake. Node's HTTP client sends no ALPN
+ * extension by default, and some servers reject such connections (for example
+ * with 421 Misdirected Request). The client speaks only HTTP/1.1.
+ */
+const ALPN_PROTOCOLS = ["http/1.1"];
+
+// The global agent's socket timeout is left out: axios copies the options of a
+// supplied agent into its CONNECT agent for proxies, where the timeout would
+// become a deadline for opening the tunnel.
+const { timeout: _socketTimeout, ...globalAgentOptions } = https.globalAgent.options;
+
+/**
+ * Agent for verified HTTPS requests: Node's global agent settings (keep-alive,
+ * proxy handling) plus ALPN.
+ */
+const httpsAgent = new https.Agent({
+  ...globalAgentOptions,
+  ALPNProtocols: ALPN_PROTOCOLS,
+});
 
 /**
  * Fetches content from remote sources using HTTP/HTTPS.
@@ -189,8 +210,13 @@ export class HttpFetcher implements ContentFetcher {
             },
           };
 
-          if (this.accessPolicy.shouldAllowInvalidTls(currentUrl)) {
-            config.httpsAgent = new https.Agent({ rejectUnauthorized: false });
+          if (new URL(currentUrl).protocol === "https:") {
+            config.httpsAgent = this.accessPolicy.shouldAllowInvalidTls(currentUrl)
+              ? new https.Agent({
+                  rejectUnauthorized: false,
+                  ALPNProtocols: ALPN_PROTOCOLS,
+                })
+              : httpsAgent;
           }
 
           // A throttled retry waits here too, together with every other
